@@ -39,7 +39,7 @@ class SessionResponse(BaseModel):
     nozzle_id: str
     user_id: Optional[str] = None
     status: SessionStatus
-    qr_data: str
+    qr_data: Optional[str] = None
     started_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None

@@ -4,6 +4,8 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from google.api_core.exceptions import AlreadyExists
+from google.cloud.firestore_v1 import transactional
 
 from core.firebase import Collections, ensure_utc, get_db
 from models.flagging import FlaggingRules, FraudRiskStatus
@@ -225,15 +227,24 @@ def record_flag(
             .where("entity_id", "==", entity_id)
             .where("transaction_id", "==", transaction_id)
             .where("trigger_type", "==", trigger_type)
-            .where("status", "==", "active")
             .limit(1)
             .get()
         )
         if duplicate:
-            return {"flag": duplicate[0].to_dict(), "blacklist": None,
-                    "escalated": False, "level": None}
+            existing_flag = duplicate[0].to_dict()
+            result = {"flag": existing_flag, "blacklist": None, "escalated": False, "level": None}
+            if existing_flag.get("status") == "active" and existing_flag.get("escalation_pending"):
+                result.update(_evaluate_escalation(
+                    db, entity_type=entity_type, entity_id=entity_id,
+                    entity_name=entity_name, trigger_flag=existing_flag,
+                ))
+                duplicate[0].reference.update({"escalation_pending": False})
+            return result
 
-    flag_id = str(uuid.uuid4())
+    automatic = bool(transaction_id and source != "manual")
+    flag_id = (str(uuid.uuid5(uuid.NAMESPACE_URL,
+               f"fuelguard:flag:{transaction_id}:{entity_type}:{entity_id}:{trigger_type}"))
+               if automatic else str(uuid.uuid4()))
     flag = {
         "id": flag_id,
         "entity_type": entity_type,
@@ -253,8 +264,24 @@ def record_flag(
         "dismissed_by": None,
         "dismissed_at": None,
         "dismissal_note": None,
+        "escalation_pending": True,
     }
-    db.collection(Collections.FLAGS).document(flag_id).set(flag)
+    flag_ref = db.collection(Collections.FLAGS).document(flag_id)
+    if automatic:
+        try:
+            flag_ref.create(flag)
+        except AlreadyExists:
+            existing_flag = flag_ref.get().to_dict()
+            result = {"flag": existing_flag, "blacklist": None, "escalated": False, "level": None}
+            if existing_flag.get("status") == "active" and existing_flag.get("escalation_pending"):
+                result.update(_evaluate_escalation(
+                    db, entity_type=entity_type, entity_id=entity_id,
+                    entity_name=entity_name, trigger_flag=existing_flag,
+                ))
+                flag_ref.update({"escalation_pending": False})
+            return result
+    else:
+        flag_ref.set(flag)
 
     result: Dict[str, Any] = {"flag": flag, "blacklist": None, "escalated": False, "level": None}
     try:
@@ -262,99 +289,82 @@ def record_flag(
             db, entity_type=entity_type, entity_id=entity_id, entity_name=entity_name,
             trigger_flag=flag,
         ))
+        flag_ref.update({"escalation_pending": False})
     except Exception:
         logger.exception("Escalation evaluation failed for %s/%s", entity_type, entity_id)
+        if automatic:
+            raise
     return result
 
 
 def _evaluate_escalation(
-    db,
-    *,
-    entity_type: str,
-    entity_id: str,
-    entity_name: Optional[str],
-    trigger_flag: dict,
+    db, *, entity_type: str, entity_id: str, entity_name: Optional[str], trigger_flag: dict,
 ) -> Dict[str, Any]:
     rules = get_rules(db)
     flags_in_window = count_flags_in_window(db, entity_type, entity_id, rules.flag_window_days)
-
     threshold_key = _THRESHOLD_KEY.get(entity_type)
-    if not threshold_key:
-        return {"escalated": False, "level": None, "blacklist": None, "flags_in_window": flags_in_window}
-
-    threshold = getattr(rules, threshold_key)
-    out: Dict[str, Any] = {"escalated": False, "level": None, "blacklist": None,
-                           "flags_in_window": flags_in_window}
-
-    if not rules.auto_blacklist_enabled or flags_in_window < threshold:
+    out = {"escalated": False, "level": None, "blacklist": None, "flags_in_window": flags_in_window}
+    if not threshold_key or not rules.auto_blacklist_enabled or flags_in_window < getattr(rules, threshold_key):
         return out
-
-    if flags_in_window >= rules.level_3_flags:
-        level = 3
-    elif flags_in_window >= rules.level_2_flags:
-        level = 2
-    else:
-        level = 1
-
+    level = 3 if flags_in_window >= rules.level_3_flags else 2 if flags_in_window >= rules.level_2_flags else 1
     existing = get_active_blacklist_entry(db, entity_type, entity_id)
     now = datetime.now(timezone.utc)
+    # A stable per-entity registry serializes creation as well as upgrades.
+    # Blacklist records retain separate IDs so removed entries keep their history.
+    lock_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fuelguard:blacklist:{entity_type}:{entity_id}"))
+    lock_ref = db.collection(Collections.BLACKLIST_LOCKS).document(lock_id)
+    new_id = str(uuid.uuid4())
 
-    if existing and existing.get("status") == "under_review":
-        # Under review means a human is deciding — the engine never overrides it.
-        out["blacklist"] = existing
-        out["level"] = existing.get("level")
-        return out
+    @transactional
+    def persist(transaction):
+        lock = lock_ref.get(transaction=transaction)
+        current_id = (lock.to_dict() or {}).get("entry_id") if lock.exists else None
+        current_id = current_id or (existing["id"] if existing else new_id)
+        ref = db.collection(Collections.BLACKLIST).document(current_id)
+        snapshot = ref.get(transaction=transaction)
+        current = snapshot.to_dict() if snapshot.exists else None
+        # An administrator may have replaced a previously removed automatic entry.
+        if current and current.get("status") == "removed" and existing and existing["id"] != current_id:
+            ref = db.collection(Collections.BLACKLIST).document(existing["id"])
+            snapshot = ref.get(transaction=transaction)
+            current = snapshot.to_dict() if snapshot.exists else None
+        if current and current.get("status") == "under_review":
+            return current, False, None
+        if current and current.get("status") == "removed":
+            removed_at = ensure_utc(current.get("removed_at"))
+            triggered_at = ensure_utc(trigger_flag.get("created_at"))
+            if removed_at and triggered_at and triggered_at <= removed_at:
+                return None, False, None
+            ref = db.collection(Collections.BLACKLIST).document(new_id)
+            current = None
+        previous_level = int(current.get("level") or 1) if current else None
+        changed = not current or level > previous_level
+        if current:
+            entry = {**current, "id": ref.id, "flags_count": flags_in_window, "updated_at": now}
+            if changed:
+                entry.update({"level": level, "reason": trigger_flag["description"],
+                              "restrictions": derive_restrictions(entity_type, level),
+                              "auto_escalated": True, "window_days": rules.flag_window_days})
+            transaction.update(ref, entry)
+        else:
+            entry = {
+                "id": ref.id, "entity_type": entity_type, "entity_id": entity_id,
+                "entity_name": entity_name, "level": level, "status": "active",
+                "reason": trigger_flag["description"], "restrictions": derive_restrictions(entity_type, level),
+                "flags_count": flags_in_window, "window_days": rules.flag_window_days,
+                "auto_escalated": True, "flagged_by": "system", "removed_by": None,
+                "removed_at": None, "removal_note": None, "created_at": now, "updated_at": now,
+            }
+            transaction.create(ref, entry)
+        transaction.set(lock_ref, {"entry_id": ref.id, "entity_type": entity_type, "entity_id": entity_id})
+        return entry, changed, previous_level
 
-    if existing:
-        entry_ref = db.collection(Collections.BLACKLIST).document(existing["id"])
-        if int(existing.get("level") or 1) >= level:
-            entry_ref.update({
-                "flags_count": flags_in_window,
-                "updated_at": now,
-            })
-            existing["flags_count"] = flags_in_window
-            out.update({"escalated": False, "level": existing.get("level"), "blacklist": existing})
-            return out
-
-        # Upgrade only — the engine tightens but never loosens.
-        previous_level = int(existing.get("level") or 1)
-        entry_ref.update({
-            "level": level,
-            "reason": trigger_flag["description"],
-            "flags_count": flags_in_window,
-            "window_days": rules.flag_window_days,
-            "restrictions": derive_restrictions(entity_type, level),
-            "updated_at": now,
-        })
-        escalated_entry = {**existing, "level": level, "flags_count": flags_in_window}
-        _record_escalation_event(db, escalated_entry, trigger_flag, flags_in_window,
-                                 rules.flag_window_days, upgraded_from=previous_level)
-        out.update({"escalated": True, "level": level, "blacklist": escalated_entry})
-        return out
-
-    entry_id = str(uuid.uuid4())
-    entry = {
-        "id": entry_id,
-        "entity_type": entity_type,
-        "entity_id": entity_id,
-        "entity_name": entity_name,
-        "level": level,
-        "status": "active",
-        "reason": trigger_flag["description"],
-        "restrictions": derive_restrictions(entity_type, level),
-        "flags_count": flags_in_window,
-        "window_days": rules.flag_window_days,
-        "auto_escalated": True,
-        "flagged_by": "system",
-        "removed_by": None,
-        "removed_at": None,
-        "removal_note": None,
-        "created_at": now,
-        "updated_at": now,
-    }
-    db.collection(Collections.BLACKLIST).document(entry_id).set(entry)
-    _record_escalation_event(db, entry, trigger_flag, flags_in_window, rules.flag_window_days)
-    out.update({"escalated": True, "level": level, "blacklist": entry})
+    entry, changed, previous_level = persist(db.transaction())
+    if entry:
+        if entry.get("status") == "active" and entry.get("auto_escalated"):
+            _record_escalation_event(db, entry, trigger_flag, flags_in_window, rules.flag_window_days,
+                                     upgraded_from=previous_level if changed else None)
+        out.update({"escalated": changed, "level": entry.get("level"), "blacklist": entry})
     return out
 
 
@@ -376,8 +386,8 @@ def _record_escalation_event(
     name = entry.get("entity_name") or entry["entity_id"]
     action = "upgraded to" if upgraded_from else "moved to"
 
-    alert_id = str(uuid.uuid4())
-    db.collection(Collections.FRAUD_ALERTS).document(alert_id).set({
+    alert_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fuelguard:escalation:{entry['id']}:{entry['level']}"))
+    alert = {
         "id": alert_id,
         "alert_type": "blacklist_escalation",
         "transaction_id": trigger_flag.get("transaction_id"),
@@ -395,10 +405,14 @@ def _record_escalation_event(
         "resolution_note": None,
         "flagged_by": "system",
         "created_at": now,
-    })
+    }
+    try:
+        db.collection(Collections.FRAUD_ALERTS).document(alert_id).create(alert)
+    except AlreadyExists:
+        pass
 
     notification = {
-        "id": str(uuid.uuid4()),
+        "id": alert_id,
         "type": "blacklist_escalation",
         "audience": "user" if entity_type == "customer" else "admin",
         "user_id": entry["entity_id"] if entity_type == "customer" else None,
@@ -413,7 +427,10 @@ def _record_escalation_event(
         "is_read": False,
         "created_at": now,
     }
-    db.collection(Collections.NOTIFICATIONS).add(notification)
+    try:
+        db.collection(Collections.NOTIFICATIONS).document(alert_id).create(notification)
+    except AlreadyExists:
+        pass
 
 
 def _entity_label(entity_type: str) -> str:

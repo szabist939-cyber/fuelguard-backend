@@ -124,6 +124,7 @@ class Collections:
     IOT_FIRMWARE    = "iot_firmware"
     OTP_STORE       = "otp_store"
     BLACKLIST       = "blacklist"
+    BLACKLIST_LOCKS = "blacklist_entity_locks"
     COMPLAINTS      = "complaints"
     NOTIFICATIONS   = "notifications"
     FAVORITES       = "favorites"

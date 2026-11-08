@@ -30,6 +30,7 @@ class NozzleCreate(BaseModel):
     hardware_serial: str = Field(description="Physical serial number printed on the device")
     flow_meter_model: Optional[str] = None
     max_flow_rate: float = Field(default=60.0, description="Max flow rate in litres/min")
+    assigned_employee_id: Optional[str] = None
 
 
 class NozzleUpdate(BaseModel):
@@ -39,6 +40,7 @@ class NozzleUpdate(BaseModel):
     flow_meter_model: Optional[str] = None
     max_flow_rate: Optional[float] = None
     status: Optional[NozzleStatus] = None
+    assigned_employee_id: Optional[str] = None
 
 
 class NozzleResponse(BaseModel):
@@ -55,6 +57,7 @@ class NozzleResponse(BaseModel):
     is_active: bool
     tamper_detected: bool
     current_flow_rate: Optional[float] = None
+    assigned_employee_id: Optional[str] = None
     total_litres_today: float = 0.0
     last_seen: Optional[datetime] = None
     created_at: Optional[datetime] = None

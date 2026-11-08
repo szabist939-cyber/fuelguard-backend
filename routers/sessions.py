@@ -7,6 +7,7 @@ from io import BytesIO
 
 import qrcode
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from google.cloud.firestore_v1 import transactional
 
 from core.dependencies import get_current_user, require_admin
 from core.firebase import Collections, ensure_utc, get_db
@@ -19,8 +20,22 @@ from models.session import (
     SessionLinkRequest,
     SessionResponse,
 )
+from services import flagging_service
 
 router = APIRouter()
+
+
+def _check_attendant(db, employee_id):
+    if not employee_id:
+        return
+    employee = db.collection(Collections.USERS).document(employee_id).get()
+    if not employee.exists or not employee.to_dict().get("is_active", True):
+        raise HTTPException(status_code=403, detail="Assigned attendant is unavailable")
+    enforcement = flagging_service.enforce_transaction_blacklists(
+        db, employee_id=employee_id, customer_id=None, payment_method=None,
+    )
+    if enforcement["rejected"]:
+        raise HTTPException(status_code=403, detail=enforcement["rejected"])
 
 
 def _generate_qr_base64(data: str) -> str:
@@ -48,6 +63,8 @@ async def generate_qr(payload: QRGenerateRequest, _: dict = Depends(require_admi
     session_doc = {
         "id": session_id,
         "nozzle_id": payload.nozzle_id,
+        "station_id": nozzle_doc.to_dict().get("station_id"),
+        "employee_id": nozzle_doc.to_dict().get("assigned_employee_id"),
         "user_id": None,
         "status": "pending",
         "qr_data": qr_data,
@@ -86,6 +103,7 @@ async def scan_qr(payload: QRScanRequest, current_user: dict = Depends(get_curre
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Session is not available (status: {session['status']})",
         )
+    _check_attendant(db, session.get("employee_id"))
 
     now        = datetime.now(timezone.utc)
     expires_at = ensure_utc(session.get("expires_at"))
@@ -95,7 +113,7 @@ async def scan_qr(payload: QRScanRequest, current_user: dict = Depends(get_curre
 
     # Use a Firestore transaction to prevent a race condition where two concurrent
     # requests scan the same QR code and both pass the "pending" status check.
-    @db.transaction()
+    @transactional
     def _activate(transaction, ref):
         snapshot = ref.get(transaction=transaction)
         if not snapshot.exists or snapshot.to_dict().get("status") != "pending":
@@ -107,7 +125,7 @@ async def scan_qr(payload: QRScanRequest, current_user: dict = Depends(get_curre
         })
 
     try:
-        _activate(session_ref)
+        _activate(db.transaction(), session_ref)
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -132,6 +150,7 @@ async def start_device_session(
     nozzle_doc = db.collection(Collections.NOZZLES).document(payload.nozzle_id).get()
     if not nozzle_doc.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Nozzle not found")
+    _check_attendant(db, nozzle_doc.to_dict().get("assigned_employee_id"))
 
     # If an active session already exists for this nozzle, reuse it.
     existing = (
@@ -143,6 +162,8 @@ async def start_device_session(
     )
     if existing:
         s = existing[0].to_dict()
+        if s.get("user_id") != current_user["uid"]:
+            raise HTTPException(status_code=409, detail="Nozzle is in use by another customer")
         return {"session_id": s["id"], "nozzle_id": payload.nozzle_id, "status": "active"}
 
     session_id = str(uuid.uuid4())
@@ -150,6 +171,8 @@ async def start_device_session(
     session_doc = {
         "id":             session_id,
         "nozzle_id":      payload.nozzle_id,
+        "station_id":     nozzle_doc.to_dict().get("station_id"),
+        "employee_id":    nozzle_doc.to_dict().get("assigned_employee_id"),
         "user_id":        current_user["uid"],
         "status":         "active",
         "qr_data":        None,
@@ -189,12 +212,15 @@ async def check_concurrent_sessions(
 
 
 @router.get("/{session_id}", response_model=SessionResponse)
-async def get_session(session_id: str, _: dict = Depends(get_current_user)):
+async def get_session(session_id: str, current_user: dict = Depends(get_current_user)):
     db  = get_db()
     doc = db.collection(Collections.SESSIONS).document(session_id).get()
     if not doc.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    return SessionResponse(**{**doc.to_dict(), "id": doc.id})
+    data = doc.to_dict()
+    if data.get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Not your session")
+    return SessionResponse(**{**data, "id": doc.id})
 
 
 @router.get("")
@@ -241,13 +267,15 @@ async def link_user_to_session(
 async def close_session(
     session_id: str,
     payload: SessionCloseRequest,
-    _: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     db  = get_db()
     ref = db.collection(Collections.SESSIONS).document(session_id)
     doc = ref.get()
     if not doc.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    if doc.to_dict().get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Not your session")
     if doc.to_dict()["status"] not in ("active", "pending"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Session is already closed")
     ref.update({

@@ -30,6 +30,8 @@ def get_current_user(
         )
 
     uid: str | None = payload.get("uid")
+    if payload.get("type") != "access":
+        raise HTTPException(status_code=401, detail="An access token is required")
     if not uid:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

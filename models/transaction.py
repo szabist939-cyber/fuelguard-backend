@@ -1,4 +1,5 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from math import isclose
 from typing import Optional
 from enum import Enum
 from datetime import datetime
@@ -24,10 +25,23 @@ class TransactionCreate(BaseModel):
     user_id: str
     vehicle_id: Optional[str] = None
     fuel_type: str
-    litres_dispensed: float = Field(gt=0)
-    price_per_litre: float = Field(gt=0)
+    litres_dispensed: float = Field(gt=0, allow_inf_nan=False)
+    price_per_litre: float = Field(gt=0, allow_inf_nan=False)
     payment_method: PaymentMethod = PaymentMethod.CASH
     employee_id: Optional[str] = None
+    flowmeter_litres: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    dispenser_litres: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    tamper_detected: bool = False
+
+    @model_validator(mode="after")
+    def validate_sensor_pair(self):
+        if (self.flowmeter_litres is None) != (self.dispenser_litres is None):
+            raise ValueError("Supply both flowmeter_litres and dispenser_litres, or neither")
+        if self.dispenser_litres is not None and not isclose(
+            self.dispenser_litres, self.litres_dispensed, rel_tol=0, abs_tol=0.001
+        ):
+            raise ValueError("Dispensed litres must match the dispenser reading")
+        return self
 
 
 class TransactionResponse(BaseModel):
@@ -47,6 +61,11 @@ class TransactionResponse(BaseModel):
     receipt_url: Optional[str] = None
     evidence_url: Optional[str] = None
     is_flagged: bool = False
+    flowmeter_litres: Optional[float] = None
+    dispenser_litres: Optional[float] = None
+    discrepancy_percent: Optional[float] = None
+    tamper_detected: bool = False
+    fraud_analysis_status: Optional[str] = None
     created_at: Optional[datetime] = None
 
 

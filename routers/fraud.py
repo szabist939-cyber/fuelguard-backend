@@ -247,6 +247,8 @@ async def flag_transaction(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
 
     tx       = tx_doc.to_dict()
+    if tx.get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Not your transaction")
     alert_id = str(uuid.uuid4())
     data = {
         "id": alert_id,

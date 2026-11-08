@@ -12,7 +12,7 @@ from core.rate_limit import register_rate_limiter
 from routers import (
     admin, auth, evidence, fleet, flagging, fraud, iot,
     notifications, nozzles, prices, reports, sessions, stations,
-    transactions, users,
+    transactions, users, mobile_fraud,
 )
 
 logging.basicConfig(
@@ -62,6 +62,7 @@ app.include_router(transactions.router, prefix=PREFIX + "/transactions", tags=["
 app.include_router(reports.router,      prefix=PREFIX + "/reports",      tags=["Reports"])
 app.include_router(evidence.router,     prefix=PREFIX + "/evidence",     tags=["Evidence"])
 app.include_router(fraud.router,        prefix=PREFIX + "/fraud",        tags=["Fraud"])
+app.include_router(mobile_fraud.router, prefix=PREFIX + "/fraud", tags=["Mobile Fraud Analytics"])
 app.include_router(flagging.router,     prefix=PREFIX + "/flagging",     tags=["Flagging & Blacklist"])
 app.include_router(notifications.router, prefix=PREFIX + "/notifications", tags=["Notifications"])
 app.include_router(stations.router,     prefix=PREFIX + "/stations",     tags=["Stations"])

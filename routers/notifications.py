@@ -25,7 +25,6 @@ async def list_my_notifications(
         db.collection(Collections.NOTIFICATIONS)
         .where("audience", "==", "user")
         .where("user_id", "==", current_user["uid"])
-        .limit(limit)
         .get()
     )
     items = sorted(
@@ -34,7 +33,7 @@ async def list_my_notifications(
         or datetime.min.replace(tzinfo=timezone.utc),
         reverse=True,
     )
-    return {"total": len(items), "items": items}
+    return {"total": len(items), "items": items[:limit]}
 
 
 @router.patch("/{notification_id}/read")

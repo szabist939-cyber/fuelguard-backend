@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import uuid
+import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from google.cloud.firestore_v1 import transactional
+from google.api_core.exceptions import Aborted, AlreadyExists, DeadlineExceeded, ServiceUnavailable
 
 from core.cache import TAG_DASHBOARD, TAG_NOZZLES, TAG_TRANSACTIONS, invalidate
 from core.dependencies import get_current_user, require_admin
@@ -15,8 +18,32 @@ from models.transaction import (
 )
 from services import flagging_service
 from services.report_service import generate_receipt_pdf
+from services.fraud_service import analyze_transaction_for_fraud
 
 router = APIRouter()
+
+
+def _finish_transaction(db, data: dict) -> TransactionResponse:
+    """Resume post-commit work without resetting notifications on a retry."""
+    tx_id = data["id"]
+    try:
+        notification_id = f"completed_{tx_id}"
+        try:
+            db.collection(Collections.NOTIFICATIONS).document(notification_id).create({
+                "id": notification_id, "type": "transaction_completed", "audience": "user",
+                "user_id": data["user_id"], "title": "Transaction completed",
+                "body": f"{data['litres_dispensed']:.1f} L of {data['fuel_type']} recorded for PKR {data['total_amount']:,.0f}.",
+                "transaction_id": tx_id, "is_read": False,
+                "created_at": data.get("created_at") or datetime.now(timezone.utc),
+            })
+        except AlreadyExists:
+            pass
+        if data.get("fraud_analysis_status") != "completed":
+            analyze_transaction_for_fraud(db, data)
+        return TransactionResponse(**db.collection(Collections.TRANSACTIONS).document(tx_id).get().to_dict())
+    except Exception:
+        logging.getLogger(__name__).exception("Transaction post-processing pending for %s", tx_id)
+        raise HTTPException(status_code=503, detail="Transaction saved; fraud analysis is pending. Retry safely.", headers={"Retry-After": "1"})
 
 
 @router.post("", response_model=TransactionResponse, status_code=status.HTTP_201_CREATED)
@@ -31,6 +58,19 @@ async def create_transaction(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
 
     session = session_doc.to_dict()
+    is_admin = current_user.get("role") in ("admin", "super_admin")
+    if not is_admin and (
+        session.get("user_id") != current_user["uid"] or payload.user_id != current_user["uid"]
+    ):
+        raise HTTPException(status_code=403, detail="Not your session")
+    if session.get("nozzle_id") != payload.nozzle_id:
+        raise HTTPException(status_code=400, detail="Nozzle does not match session")
+    # A lost response must not turn a retry into a duplicate or strand an
+    # offline queue. Existing completed sessions return the original record.
+    if session.get("transaction_id"):
+        existing = db.collection(Collections.TRANSACTIONS).document(session["transaction_id"]).get()
+        if existing.exists:
+            return _finish_transaction(db, existing.to_dict())
     if session["status"] != "active":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -40,9 +80,10 @@ async def create_transaction(
     # Blacklist enforcement runs before anything is written. A level 3
     # attendant is suspended and cannot dispense; lower levels travel as
     # stamps the admin panel can filter on.
+    employee_id = session.get("employee_id") or (payload.employee_id if is_admin else None)
     enforcement = flagging_service.enforce_transaction_blacklists(
         db,
-        employee_id=payload.employee_id,
+        employee_id=employee_id,
         customer_id=payload.user_id,
         payment_method=payload.payment_method.value,
     )
@@ -59,7 +100,7 @@ async def create_transaction(
             detail="Transaction amount must be greater than zero",
         )
 
-    tx_id = str(uuid.uuid4())
+    tx_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fuelguard:session:{payload.session_id}"))
     data  = {
         "id": tx_id,
         "session_id": payload.session_id,
@@ -72,8 +113,12 @@ async def create_transaction(
         "total_amount": total_amount,
         "payment_method": payload.payment_method.value,
         "status": "completed",
-        "employee_id": payload.employee_id,
-        "station_id": session.get("station_id"),
+        "employee_id": employee_id,
+        "station_id": session.get("station_id") or flagging_service.resolve_station_id(db, {"nozzle_id": payload.nozzle_id}),
+        "flowmeter_litres": payload.flowmeter_litres,
+        "dispenser_litres": payload.dispenser_litres,
+        "tamper_detected": payload.tamper_detected,
+        "fraud_analysis_status": "pending",
         "receipt_url": None,
         "evidence_url": None,
         "is_flagged": False,
@@ -81,36 +126,34 @@ async def create_transaction(
         **enforcement["stamps"],
         "created_at": datetime.now(timezone.utc),
     }
-    db.collection(Collections.TRANSACTIONS).document(tx_id).set(data)
+    @transactional
+    def commit_transaction(transaction):
+        session_ref = db.collection(Collections.SESSIONS).document(payload.session_id)
+        latest = session_ref.get(transaction=transaction).to_dict()
+        if latest.get("transaction_id"):
+            return latest["transaction_id"]
+        if latest.get("status") != "active":
+            raise HTTPException(status_code=409, detail="Session is no longer active")
+        transaction.create(db.collection(Collections.TRANSACTIONS).document(tx_id), data)
+        transaction.update(session_ref, {
+            "status": "completed", "ended_at": datetime.now(timezone.utc),
+            "transaction_id": tx_id, "total_litres": payload.litres_dispensed,
+            "total_amount": total_amount,
+        })
+        return tx_id
+
+    try:
+        committed_id = commit_transaction(db.transaction())
+    except (Aborted, DeadlineExceeded, ServiceUnavailable):
+        raise HTTPException(status_code=503, detail="Session is busy. Retry this transaction safely.", headers={"Retry-After": "1"})
+    except ValueError as exc:
+        if not isinstance(exc.__cause__, Aborted):
+            raise
+        raise HTTPException(status_code=503, detail="Session is busy. Retry this transaction safely.", headers={"Retry-After": "1"})
+    data = db.collection(Collections.TRANSACTIONS).document(committed_id).get().to_dict()
     invalidate(TAG_TRANSACTIONS, TAG_DASHBOARD, TAG_NOZZLES)
 
-    # The customer's notification feed is real data, not decoration: every
-    # completed fill lands here with the verified numbers.
-    db.collection(Collections.NOTIFICATIONS).add({
-        "id": str(uuid.uuid4()),
-        "type": "transaction_completed",
-        "audience": "user",
-        "user_id": payload.user_id,
-        "title": "Transaction completed",
-        "body": (
-            f"{payload.litres_dispensed:.1f} L of {payload.fuel_type} verified"
-            f" for PKR {total_amount:,.0f}."
-        ),
-        "transaction_id": tx_id,
-        "is_read": False,
-        "created_at": datetime.now(timezone.utc),
-    })
-
-    # Close the session atomically after the transaction is recorded
-    db.collection(Collections.SESSIONS).document(payload.session_id).update({
-        "status": "completed",
-        "ended_at": datetime.now(timezone.utc),
-        "transaction_id": tx_id,
-        "total_litres": payload.litres_dispensed,
-        "total_amount": total_amount,
-    })
-
-    return TransactionResponse(**data)
+    return _finish_transaction(db, data)
 
 
 @router.get("/my")

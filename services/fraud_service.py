@@ -4,8 +4,12 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from decimal import Decimal
+from google.api_core.exceptions import AlreadyExists
 
 from core.firebase import Collections, ensure_utc
+from core.cache import TAG_DASHBOARD, TAG_FRAUD, TAG_TRANSACTIONS, invalidate
+from services import flagging_service
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +30,7 @@ def analyze_transaction_for_fraud(db, transaction: dict) -> list[dict[str, Any]]
       6. Transaction on a nozzle with an active tamper flag
     """
     alerts: list[dict[str, Any]] = []
+    failed_checks = []
 
     tx_id      = transaction.get("id")
     nozzle_id  = transaction.get("nozzle_id")
@@ -36,7 +41,7 @@ def analyze_transaction_for_fraud(db, transaction: dict) -> list[dict[str, Any]]
     created_at = ensure_utc(transaction.get("created_at"))
 
     def _create_alert(alert_type: str, description: str, severity: str = "medium") -> dict:
-        alert_id = str(uuid.uuid4())
+        alert_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fuelguard:{tx_id}:{alert_type}"))
         alert = {
             "id": alert_id,
             "alert_type": alert_type,
@@ -51,10 +56,25 @@ def analyze_transaction_for_fraud(db, transaction: dict) -> list[dict[str, Any]]
             "created_at": datetime.now(timezone.utc),
         }
         try:
-            db.collection(Collections.FRAUD_ALERTS).document(alert_id).set(alert)
+            ref = db.collection(Collections.FRAUD_ALERTS).document(alert_id)
+            try:
+                ref.create(alert)
+            except AlreadyExists:
+                alert = ref.get().to_dict()
             alerts.append(alert)
+            notification = {
+                "id": alert_id, "type": "fraud_alert", "audience": "user",
+                "user_id": user_id, "title": "Fuel verification alert",
+                "body": description, "transaction_id": tx_id,
+                "is_read": False, "created_at": alert["created_at"],
+            }
+            try:
+                db.collection(Collections.NOTIFICATIONS).document(alert_id).create(notification)
+            except AlreadyExists:
+                pass
         except Exception:
             logger.exception("Failed to write fraud alert %s for transaction %s", alert_id, tx_id)
+            raise
         return alert
 
     # ── Check 1: Unusual volume ───────────────────────────────────────────────
@@ -105,6 +125,7 @@ def analyze_transaction_for_fraud(db, transaction: dict) -> list[dict[str, Any]]
                 )
         except Exception:
             logger.exception("Blacklist check failed for user %s", user_id)
+            failed_checks.append("blacklist")
 
     # ── Check 5: Rapid consecutive transactions on same nozzle ───────────────
     if created_at and nozzle_id:
@@ -117,7 +138,7 @@ def analyze_transaction_for_fraud(db, transaction: dict) -> list[dict[str, Any]]
                 .where("created_at", "<", created_at)
                 .get()
             )
-            if len(list(recent)) > 3:
+            if len(list(recent)) >= 3:
                 _create_alert(
                     "pattern_anomaly",
                     f"Nozzle {nozzle_id} processed > 3 transactions in a 5-minute window.",
@@ -125,6 +146,7 @@ def analyze_transaction_for_fraud(db, transaction: dict) -> list[dict[str, Any]]
                 )
         except Exception:
             logger.exception("Rapid-transaction check failed for nozzle %s", nozzle_id)
+            failed_checks.append("rapid_activity")
 
     # ── Check 6: Transaction on a tampered nozzle ────────────────────────────
     if nozzle_id:
@@ -138,5 +160,46 @@ def analyze_transaction_for_fraud(db, transaction: dict) -> list[dict[str, Any]]
                 )
         except Exception:
             logger.exception("Tamper check failed for nozzle %s", nozzle_id)
+            failed_checks.append("tamper")
 
+    # Hardware readings are retained with the transaction so detection does not
+    # depend on a second best-effort request from a phone on offline WiFi.
+    rules = flagging_service.get_rules(db)
+    flow = transaction.get("flowmeter_litres")
+    dispenser = transaction.get("dispenser_litres")
+    discrepancy_percent = None
+    exceeds_threshold = False
+    if flow is not None and dispenser is not None:
+        if flow > 0:
+            raw_percent = (Decimal(str(dispenser)) - Decimal(str(flow))) / Decimal(str(flow)) * 100
+            discrepancy_percent = round(float(raw_percent), 2)
+            exceeds_threshold = abs(raw_percent) >= Decimal(str(rules.discrepancy_threshold_percent))
+        if (flow == 0 and dispenser > 0) or (
+            exceeds_threshold
+        ):
+            _create_alert("flow_discrepancy", (
+                f"Flow meter recorded {flow:.3f} L; dispenser recorded {dispenser:.3f} L. "
+                + (f"Difference: {discrepancy_percent:+.2f}%." if discrepancy_percent is not None
+                   else "Dispenser reported fuel with no measured flow.")
+            ), "high")
+    if transaction.get("tamper_detected") and not any(
+        a["alert_type"] == "tamper_detected" for a in alerts
+    ):
+        _create_alert("tamper_detected", "Hardware tampering was detected during this session.", "critical")
+
+    for alert in alerts:
+        if alert["alert_type"] in ("flow_discrepancy", "tamper_detected", "price_mismatch"):
+            flagging_service.flag_transaction_entities(
+                db, transaction, trigger_type=alert["alert_type"],
+                severity=alert["severity"], description=alert["description"],
+                discrepancy_percent=discrepancy_percent,
+            )
+    if failed_checks:
+        raise RuntimeError(f"Fraud checks incomplete: {', '.join(failed_checks)}")
+    db.collection(Collections.TRANSACTIONS).document(tx_id).update({
+        "discrepancy_percent": discrepancy_percent,
+        "is_flagged": bool(alerts) or transaction.get("is_flagged", False),
+        "fraud_analysis_status": "completed",
+    })
+    invalidate(TAG_DASHBOARD, TAG_FRAUD, TAG_TRANSACTIONS)
     return alerts

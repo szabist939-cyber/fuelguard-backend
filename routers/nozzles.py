@@ -19,6 +19,15 @@ from models.nozzle import (
 router = APIRouter()
 
 
+def _validate_attendant(db, employee_id):
+    if employee_id is None:
+        return
+    employee = db.collection(Collections.USERS).document(employee_id).get()
+    data = employee.to_dict() if employee.exists else {}
+    if data.get("role") != "employee" or not data.get("is_active", True):
+        raise HTTPException(status_code=400, detail="Assign an active employee to the nozzle")
+
+
 @router.get("", response_model=list[NozzleResponse])
 async def list_nozzles(
     station_id: str | None = Query(None),
@@ -60,6 +69,7 @@ async def get_nozzle(nozzle_id: str, _: dict = Depends(get_current_user)):
 @router.post("", response_model=NozzleResponse, status_code=status.HTTP_201_CREATED)
 async def create_nozzle(payload: NozzleCreate, _: dict = Depends(require_admin)):
     db = get_db()
+    _validate_attendant(db, payload.assigned_employee_id)
 
     # Validate station exists before registering the nozzle
     station_doc = db.collection(Collections.STATIONS).document(payload.station_id).get()
@@ -125,6 +135,9 @@ async def update_nozzle(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Nozzle not found")
 
     updates = payload.model_dump(exclude_none=True)
+    if "assigned_employee_id" in payload.model_fields_set:
+        _validate_attendant(db, payload.assigned_employee_id)
+        updates["assigned_employee_id"] = payload.assigned_employee_id
     # model_dump() with Enums returns the .value string when mode="json" or
     # when the enum is a str-enum (which ours are), so no extra .value call needed.
     ref.update(updates)

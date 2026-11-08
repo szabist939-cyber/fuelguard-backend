@@ -21,6 +21,14 @@ router = APIRouter()
 PKT = ZoneInfo("Asia/Karachi")
 
 
+def _require_transaction_access(db, transaction_id: str, current_user: dict):
+    transaction = db.collection(Collections.TRANSACTIONS).document(transaction_id).get()
+    if not transaction.exists:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    if transaction.to_dict().get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Not your transaction")
+
+
 def _init_cloudinary() -> bool:
     """Configure Cloudinary from settings. Returns False if credentials are missing."""
     if not all([settings.CLOUDINARY_CLOUD_NAME, settings.CLOUDINARY_API_KEY, settings.CLOUDINARY_API_SECRET]):
@@ -49,6 +57,18 @@ async def upload_evidence(
     tx_doc = db.collection(Collections.TRANSACTIONS).document(transaction_id).get()
     if not tx_doc.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
+    if tx_doc.to_dict().get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Not your transaction")
+
+    evidence_id = (str(uuid.uuid5(uuid.NAMESPACE_URL, f"fuelguard:evidence:{transaction_id}:session_end"))
+                   if capture_trigger == "session_end" else str(uuid.uuid4()))
+    existing = db.collection(Collections.EVIDENCE).document(evidence_id).get()
+    if existing.exists:
+        # Repair a lost transaction-link write after a successful image upload.
+        db.collection(Collections.TRANSACTIONS).document(transaction_id).update({
+            "evidence_url": existing.to_dict()["image_url"],
+        })
+        return EvidenceResponse(**existing.to_dict())
 
     if not _init_cloudinary():
         raise HTTPException(
@@ -56,7 +76,6 @@ async def upload_evidence(
             detail="Evidence storage not configured",
         )
 
-    evidence_id = str(uuid.uuid4())
     captured_at = datetime.now(timezone.utc)
     contents = await file.read()
 
@@ -118,20 +137,22 @@ async def upload_evidence(
 @router.get("/{transaction_id}")
 async def get_evidence_for_transaction(
     transaction_id: str,
-    _: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     db = get_db()
+    _require_transaction_access(db, transaction_id, current_user)
     docs = db.collection(Collections.EVIDENCE).where("transaction_id", "==", transaction_id).get()
     return [{"id": d.id, **d.to_dict()} for d in docs]
 
 
 @router.get("/{evidence_id}/image")
-async def get_evidence_image(evidence_id: str, _: dict = Depends(get_current_user)):
+async def get_evidence_image(evidence_id: str, current_user: dict = Depends(get_current_user)):
     db = get_db()
     doc = db.collection(Collections.EVIDENCE).document(evidence_id).get()
     if not doc.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence not found")
     data = doc.to_dict()
+    _require_transaction_access(db, data.get("transaction_id", ""), current_user)
     return {"image_url": data.get("image_url"), "thumbnail_url": data.get("thumbnail_url")}
 
 

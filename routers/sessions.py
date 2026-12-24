@@ -20,7 +20,10 @@ from models.session import (
     SessionLinkRequest,
     SessionResponse,
 )
-from services import flagging_service
+from core.config import settings
+from services import flagging_service, pricing_service
+
+from services import maintenance_service  # noqa: E402
 
 router = APIRouter()
 
@@ -162,9 +165,18 @@ async def start_device_session(
     )
     if existing:
         s = existing[0].to_dict()
-        if s.get("user_id") != current_user["uid"]:
+        if s.get("user_id") == current_user["uid"]:
+            return {"session_id": s["id"], "nozzle_id": payload.nozzle_id, "status": "active"}
+        started = ensure_utc(s.get("started_at")) or ensure_utc(s.get("created_at"))
+        cutoff  = datetime.now(timezone.utc) - timedelta(minutes=settings.SESSION_ACTIVE_TIMEOUT_MINUTES)
+        if s.get("transaction_id") or not started or started > cutoff:
             raise HTTPException(status_code=409, detail="Nozzle is in use by another customer")
-        return {"session_id": s["id"], "nozzle_id": payload.nozzle_id, "status": "active"}
+        # Someone else abandoned the nozzle long ago — free it for this customer.
+        existing[0].reference.update({
+            "status": "timed_out",
+            "ended_at": datetime.now(timezone.utc),
+            "close_reason": "inactive_timeout",
+        })
 
     session_id = str(uuid.uuid4())
     now        = datetime.now(timezone.utc)
@@ -221,6 +233,45 @@ async def get_session(session_id: str, current_user: dict = Depends(get_current_
     if data.get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
         raise HTTPException(status_code=403, detail="Not your session")
     return SessionResponse(**{**data, "id": doc.id})
+
+
+@router.get("/{session_id}/pricing")
+async def get_session_pricing(session_id: str, current_user: dict = Depends(get_current_user)):
+    """
+    The authoritative price and verification rule for a session. The price is
+    locked onto the session the first time it is read, so the bill always
+    matches what the customer was shown even if the station reprices later.
+    """
+    db  = get_db()
+    ref = db.collection(Collections.SESSIONS).document(session_id)
+    doc = ref.get()
+    if not doc.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    session = doc.to_dict()
+    if session.get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Not your session")
+
+    fuel_type = session.get("fuel_type")
+    price     = session.get("price_per_litre")
+    if not fuel_type or not price:
+        nozzle_doc = db.collection(Collections.NOZZLES).document(session["nozzle_id"]).get()
+        fuel_type  = (nozzle_doc.to_dict() or {}).get("fuel_type", "petrol") if nozzle_doc.exists else "petrol"
+        price      = pricing_service.resolve_price(db, session.get("station_id"), fuel_type)
+        if not price:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"No {fuel_type} price is configured for this station. Please contact station management.",
+            )
+        ref.update({"fuel_type": fuel_type, "price_per_litre": price})
+
+    rules = flagging_service.get_rules(db)
+    return {
+        "session_id": session_id,
+        "station_id": session.get("station_id"),
+        "fuel_type": fuel_type,
+        "price_per_litre": price,
+        "discrepancy_threshold_percent": rules.discrepancy_threshold_percent,
+    }
 
 
 @router.get("")
@@ -287,20 +338,7 @@ async def close_session(
 
 
 @router.post("/timeout-check", status_code=status.HTTP_200_OK)
-async def auto_close_timed_out_sessions():
-    """
-    Background job endpoint — auto-closes expired pending sessions.
-    Should be called by a scheduled task, not end-users.
-    """
-    db  = get_db()
-    now = datetime.now(timezone.utc)
+async def auto_close_timed_out_sessions(_: dict = Depends(require_admin)):
+    """Manual trigger for the session-timeout job (the scheduler runs it every few minutes)."""
+    return maintenance_service.timeout_sessions(get_db())
 
-    docs   = db.collection(Collections.SESSIONS).where("status", "==", "pending").get()
-    closed = 0
-    for doc in docs:
-        expires_at = ensure_utc(doc.to_dict().get("expires_at"))
-        if expires_at and now > expires_at:
-            db.collection(Collections.SESSIONS).document(doc.id).update({"status": "timed_out"})
-            closed += 1
-
-    return {"timed_out_sessions_closed": closed}

@@ -203,7 +203,8 @@ class MobileFraudTests(unittest.TestCase):
             self.assertIn("attachment", csv.headers["content-disposition"])
 
     def test_transaction_creation_runs_checks_and_retry_returns_original(self):
-        self.db.seed("sessions", "session1", status="active", user_id="u1", nozzle_id="n1")
+        self.db.seed("sessions", "session1", status="active", user_id="u1", nozzle_id="n1",
+                     fuel_type="petrol", price_per_litre=100)
         payload = TransactionCreate(session_id="session1", user_id="u1", nozzle_id="n1", fuel_type="petrol",
                                     litres_dispensed=12, price_per_litre=100, flowmeter_litres=10, dispenser_litres=12)
         with patch.object(transactions, "get_db", return_value=self.db), patch.object(transactions, "transactional", side_effect=lambda f: f):
@@ -214,6 +215,18 @@ class MobileFraudTests(unittest.TestCase):
         self.assertEqual(first.fraud_analysis_status, "completed")
         self.assertEqual(self.db.data["sessions"]["session1"]["status"], "completed")
         self.assertEqual(len(self.db.data["fraud_alerts"]), 1)
+
+    def test_bill_uses_server_price_not_client_price(self):
+        self.db.seed("sessions", "session1", status="active", user_id="u1", nozzle_id="n1",
+                     fuel_type="petrol", price_per_litre=280)
+        payload = TransactionCreate(session_id="session1", user_id="u1", nozzle_id="n1", fuel_type="petrol",
+                                    litres_dispensed=10, price_per_litre=1, flowmeter_litres=10, dispenser_litres=10)
+        with patch.object(transactions, "get_db", return_value=self.db), patch.object(transactions, "transactional", side_effect=lambda f: f):
+            tx = asyncio.run(transactions.create_transaction(payload, {"uid": "u1", "role": "customer"}))
+        self.assertEqual(tx.price_per_litre, 280)
+        self.assertEqual(tx.total_amount, 2800)
+        stored = self.db.data["transactions"][tx.id]
+        self.assertTrue(stored["client_price_mismatch"])
 
     def test_cannot_submit_another_customers_session(self):
         self.db.seed("sessions", "session1", status="active", user_id="u2", nozzle_id="n1")
@@ -257,7 +270,8 @@ class MobileFraudTests(unittest.TestCase):
         self.assertEqual(other["account"]["flags"], [])
 
     def test_failed_analysis_keeps_completed_session_retryable(self):
-        self.db.seed("sessions", "session1", status="active", user_id="u1", nozzle_id="n1")
+        self.db.seed("sessions", "session1", status="active", user_id="u1", nozzle_id="n1",
+                     fuel_type="petrol", price_per_litre=100)
         payload = TransactionCreate(session_id="session1", user_id="u1", nozzle_id="n1", fuel_type="petrol",
                                     litres_dispensed=12, price_per_litre=100, flowmeter_litres=10, dispenser_litres=12)
         with patch.object(transactions, "get_db", return_value=self.db), patch.object(transactions, "transactional", side_effect=lambda f: f):

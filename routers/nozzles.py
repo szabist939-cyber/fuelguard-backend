@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import base64
 import uuid
 from datetime import datetime, timezone
+from io import BytesIO
+
+import qrcode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
@@ -57,6 +61,35 @@ async def list_tamper_alerts(
     return [{"id": d.id, **d.to_dict()} for d in docs]
 
 
+@router.get("/{nozzle_id}/qr")
+async def nozzle_qr_code(nozzle_id: str, _: dict = Depends(require_admin)):
+    """
+    The permanent QR printed on the pump. The app reads
+    fuelguard://nozzle/{id}, creates the session while online, then joins the
+    dispenser WiFi.
+    """
+    db  = get_db()
+    doc = db.collection(Collections.NOZZLES).document(nozzle_id).get()
+    if not doc.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Nozzle not found")
+    qr_data = f"fuelguard://nozzle/{nozzle_id}"
+    qr = qrcode.QRCode(version=None, box_size=10, border=4,
+                       error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(qr_data)
+    qr.make(fit=True)
+    buf = BytesIO()
+    qr.make_image(fill_color="black", back_color="white").save(buf, format="PNG")
+    data = doc.to_dict()
+    return {
+        "nozzle_id": nozzle_id,
+        "name": data.get("name"),
+        "station_id": data.get("station_id"),
+        "fuel_type": data.get("fuel_type"),
+        "qr_data": qr_data,
+        "qr_image_base64": base64.b64encode(buf.getvalue()).decode(),
+    }
+
+
 @router.get("/{nozzle_id}", response_model=NozzleResponse)
 async def get_nozzle(nozzle_id: str, _: dict = Depends(get_current_user)):
     db  = get_db()
@@ -80,7 +113,7 @@ async def create_nozzle(payload: NozzleCreate, _: dict = Depends(require_admin))
         )
 
     # BLE UUID must be unique across all registered nozzles
-    existing_ble = (
+    existing_ble = payload.ble_uuid and (
         db.collection(Collections.NOZZLES)
         .where("ble_uuid", "==", payload.ble_uuid)
         .limit(1)
@@ -93,7 +126,7 @@ async def create_nozzle(payload: NozzleCreate, _: dict = Depends(require_admin))
         )
 
     # Hardware serial must be unique
-    existing_serial = (
+    existing_serial = payload.hardware_serial and (
         db.collection(Collections.NOZZLES)
         .where("hardware_serial", "==", payload.hardware_serial)
         .limit(1)
@@ -105,9 +138,12 @@ async def create_nozzle(payload: NozzleCreate, _: dict = Depends(require_admin))
             detail=f"Hardware serial '{payload.hardware_serial}' is already registered",
         )
 
-    nozzle_id = str(uuid.uuid4())
+    nozzle_id = payload.nozzle_id or str(uuid.uuid4())
+    if payload.nozzle_id and db.collection(Collections.NOZZLES).document(nozzle_id).get().exists:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Nozzle id '{nozzle_id}' is already in use")
     data = {
-        **payload.model_dump(),
+        **payload.model_dump(exclude={"nozzle_id"}),
         "id": nozzle_id,
         # Pydantic model_dump() serialises Enums to their .value automatically
         "fuel_type": payload.fuel_type.value,

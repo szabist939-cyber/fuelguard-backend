@@ -72,6 +72,12 @@ class Settings(BaseSettings):
     # ── IoT ───────────────────────────────────────────────────────────────────
     TELEMETRY_RETENTION_DAYS: int = 30
 
+    # ── Background maintenance (session timeout, retention, escalation) ───────
+    SCHEDULER_ENABLED: bool = True
+    SCHEDULER_INTERVAL_SECONDS: int = 300
+    # An active session nobody finished frees its nozzle after this long.
+    SESSION_ACTIVE_TIMEOUT_MINUTES: int = 45
+
     @field_validator("JWT_SECRET_KEY")
     @classmethod
     def jwt_secret_must_be_strong(cls, v: str) -> str:

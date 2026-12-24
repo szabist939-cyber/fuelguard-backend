@@ -73,6 +73,59 @@ async def resolve_fraud_alert(
     return {"message": "Alert updated"}
 
 
+@router.post("/alerts/{alert_id}/escalate")
+async def escalate_fraud_alert(alert_id: str, current_user: dict = Depends(require_admin)):
+    """
+    Escalate an alert for investigation: it becomes critical, and the attendant
+    and station on the transaction receive a manual-review flag that feeds the
+    blacklist escalation ladder.
+    """
+    db  = get_db()
+    ref = db.collection(Collections.FRAUD_ALERTS).document(alert_id)
+    doc = ref.get()
+    if not doc.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+    alert = doc.to_dict()
+    if alert.get("status") == "escalated":
+        return {"message": "Alert already escalated", "flagging": None}
+
+    now = datetime.now(timezone.utc)
+    ref.update({
+        "status": "escalated",
+        "severity": "critical",
+        "escalated_by": current_user["uid"],
+        "escalated_at": now,
+    })
+
+    flagging = None
+    tx_id = alert.get("transaction_id")
+    if tx_id:
+        tx_doc = db.collection(Collections.TRANSACTIONS).document(tx_id).get()
+        if tx_doc.exists:
+            outcome = flagging_service.flag_transaction_entities(
+                db, {"id": tx_id, **tx_doc.to_dict()},
+                trigger_type="manual_review",
+                description=f"Escalated fraud alert: {alert.get('description', '')}"[:500],
+                severity="critical",
+                source="manual",
+                created_by=current_user["uid"],
+            )
+            flagging = {"escalated": outcome["escalated"], "level": outcome["level"],
+                        "flags": len(outcome["flags"])}
+
+    if alert.get("user_id"):
+        note_id = f"escalated_{alert_id}"
+        db.collection(Collections.NOTIFICATIONS).document(note_id).set({
+            "id": note_id, "type": "fraud_alert", "audience": "user",
+            "user_id": alert["user_id"], "title": "Your fraud report is under investigation",
+            "body": "Station management escalated a verification alert on one of your transactions.",
+            "transaction_id": tx_id, "is_read": False, "created_at": now,
+        })
+
+    invalidate(TAG_FRAUD, TAG_DASHBOARD)
+    return {"message": "Alert escalated", "flagging": flagging}
+
+
 @router.post("/analyze", status_code=status.HTTP_200_OK)
 async def analyze_fraud(transaction_id: str, _: dict = Depends(require_admin)):
     db     = get_db()

@@ -33,6 +33,8 @@ from services.flagging_service import (
 
 logger = logging.getLogger(__name__)
 
+from services import maintenance_service  # noqa: E402
+
 router = APIRouter()
 
 _VALID_ENTITY_TYPES = {t.value for t in FlagEntityType}
@@ -425,34 +427,7 @@ async def my_flagging_status(current_user: dict = Depends(get_current_user)):
 # ── Sweep (cron style, mirrors the evidence auto-delete pattern) ─────────────
 
 @router.post("/escalation-sweep")
-async def escalation_sweep():
-    """
-    Re-evaluates every active flag so escalations still land even if a flag
-    was recorded while the rules were tighter, or an evaluation errored.
-    Intended for a scheduled task, not end users.
-    """
-    db = get_db()
-    rules = get_rules(db)
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=rules.flag_window_days)
+async def escalation_sweep(_: dict = Depends(require_admin)):
+    """Manual trigger for the escalation sweep (the scheduler runs it hourly)."""
+    return maintenance_service.escalation_sweep(get_db())
 
-    flags = [
-        f.to_dict() for f in db.collection(Collections.FLAGS).get()
-        if f.to_dict().get("status") == "active"
-    ]
-    groups: dict[tuple[str, str], dict] = {}
-    for f in flags:
-        created = ensure_utc(f.get("created_at"))
-        if created and created >= cutoff:
-            groups.setdefault((f["entity_type"], f["entity_id"]), f)
-
-    escalated = 0
-    for (entity_type, entity_id), seed_flag in groups.items():
-        result = flagging_service._evaluate_escalation(
-            db, entity_type=entity_type, entity_id=entity_id,
-            entity_name=seed_flag.get("entity_name"), trigger_flag=seed_flag,
-        )
-        if result.get("escalated"):
-            escalated += 1
-
-    return {"entities_reviewed": len(groups), "escalations": escalated}

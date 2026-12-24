@@ -43,6 +43,8 @@ class StationResponse(BaseModel):
     distance_km: Optional[float] = None  # populated in nearby searches
     current_prices: Optional[dict] = None
     fraud_risk: Optional[dict] = None    # blacklist status, attached by the stations router
+    avg_rating: Optional[float] = None
+    rating_count: int = 0
     created_at: Optional[datetime] = None
 
 
@@ -59,3 +61,9 @@ class RouteRequest(BaseModel):
     dest_lat: float
     dest_lng: float
     fuel_type: Optional[str] = None
+
+
+class StationRatingCreate(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    comment: Optional[str] = Field(default=None, max_length=500)
+    transaction_id: Optional[str] = None

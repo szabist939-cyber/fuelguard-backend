@@ -9,8 +9,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from core.config import settings, validate_production_settings
 from core.firebase import init_firebase
 from core.rate_limit import register_rate_limiter
+from core.scheduler import start_scheduler
 from routers import (
-    admin, auth, evidence, fleet, flagging, fraud, iot,
+    admin, auth, complaints, evidence, fleet, flagging, fraud, iot,
     notifications, nozzles, prices, reports, sessions, stations,
     transactions, users, mobile_fraud,
 )
@@ -29,7 +30,10 @@ async def lifespan(app: FastAPI):
     logger.info("Production settings validated")
     init_firebase()
     logger.info("Firebase initialised — ready to serve")
+    scheduler_task = start_scheduler()
     yield
+    if scheduler_task:
+        scheduler_task.cancel()
     logger.info("Shutting down Fuel Guard API")
 
 
@@ -70,6 +74,7 @@ app.include_router(prices.router,       prefix=PREFIX + "/prices",       tags=["
 app.include_router(admin.router,        prefix=PREFIX + "/admin",        tags=["Admin"])
 app.include_router(fleet.router,        prefix=PREFIX + "/fleet",        tags=["Fleet"])
 app.include_router(iot.router,          prefix=PREFIX + "/iot",          tags=["IoT"])
+app.include_router(complaints.router,   prefix=PREFIX + "/complaints",   tags=["Complaints"])
 
 
 @app.get("/", tags=["Health"])

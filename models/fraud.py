@@ -24,6 +24,7 @@ class FraudAlertStatus(str, Enum):
     REVIEWED       = "reviewed"
     RESOLVED       = "resolved"
     FALSE_POSITIVE = "false_positive"
+    ESCALATED      = "escalated"
 
 
 class FraudSeverity(str, Enum):

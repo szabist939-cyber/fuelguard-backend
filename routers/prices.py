@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from core.dependencies import get_current_user
+from core.cache import TAG_STATIONS, invalidate
 from core.firebase import Collections, get_db
 from models.price import PriceAlertCreate, PriceAlertResponse
 
@@ -199,5 +200,8 @@ async def update_station_price(
         "price_per_litre": price_per_litre,
         "updated_by":     current_user["uid"],
         "effective_from": now,
+        "created_at":     now,
+        "is_sample":      False,
     })
+    invalidate(TAG_STATIONS)
     return {"message": "Price updated", "fuel_type": fuel_type, "price_per_litre": price_per_litre}

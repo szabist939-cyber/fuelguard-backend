@@ -21,13 +21,16 @@ class NozzleStatus(str, Enum):
 
 
 class NozzleCreate(BaseModel):
+    # Optional custom id so it can match the NOZZLE_ID flashed on the device
+    # (e.g. "NZ001"); a UUID is generated when omitted.
+    nozzle_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{2,40}$")
     name: str
     station_id: str
     fuel_type: FuelType
-    # BLE hardware pairing — required at registration
-    ble_uuid: str = Field(description="Bluetooth Low Energy UUID of the hardware device")
-    ble_device_name: str = Field(description="BLE advertised device name (as seen during scan)")
-    hardware_serial: str = Field(description="Physical serial number printed on the device")
+    # Legacy BLE pairing fields — the WiFi hardware does not need them.
+    ble_uuid: Optional[str] = Field(default=None, description="Bluetooth Low Energy UUID of the hardware device")
+    ble_device_name: Optional[str] = Field(default=None, description="BLE advertised device name")
+    hardware_serial: Optional[str] = Field(default=None, description="Physical serial number printed on the device")
     flow_meter_model: Optional[str] = None
     max_flow_rate: float = Field(default=60.0, description="Max flow rate in litres/min")
     assigned_employee_id: Optional[str] = None
@@ -48,9 +51,9 @@ class NozzleResponse(BaseModel):
     name: str
     station_id: str
     fuel_type: FuelType
-    ble_uuid: str
-    ble_device_name: str
-    hardware_serial: str
+    ble_uuid: Optional[str] = None
+    ble_device_name: Optional[str] = None
+    hardware_serial: Optional[str] = None
     flow_meter_model: Optional[str] = None
     max_flow_rate: float
     status: NozzleStatus

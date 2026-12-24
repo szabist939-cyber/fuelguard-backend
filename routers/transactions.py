@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from google.cloud.firestore_v1 import transactional
 from google.api_core.exceptions import Aborted, AlreadyExists, DeadlineExceeded, ServiceUnavailable
 
-from core.cache import TAG_DASHBOARD, TAG_NOZZLES, TAG_TRANSACTIONS, invalidate
+from core.cache import TAG_DASHBOARD, TAG_NOZZLES, TAG_STATIONS, TAG_TRANSACTIONS, invalidate
 from core.dependencies import get_current_user, require_admin
 from core.firebase import Collections, get_db
 from models.transaction import (
@@ -16,7 +16,7 @@ from models.transaction import (
     TransactionCreate,
     TransactionResponse,
 )
-from services import flagging_service
+from services import flagging_service, pricing_service
 from services.report_service import generate_receipt_pdf
 from services.fraud_service import analyze_transaction_for_fraud
 
@@ -71,7 +71,11 @@ async def create_transaction(
         existing = db.collection(Collections.TRANSACTIONS).document(session["transaction_id"]).get()
         if existing.exists:
             return _finish_transaction(db, existing.to_dict())
-    if session["status"] != "active":
+    # A queued offline transaction may sync after the scheduler timed the
+    # session out; it still belongs to the customer who started it.
+    if session["status"] != "active" and not (
+        session["status"] == "timed_out" and session.get("started_at") and session.get("user_id")
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Session is not active",
@@ -93,7 +97,19 @@ async def create_transaction(
             detail=enforcement["rejected"],
         )
 
-    total_amount = round(payload.litres_dispensed * payload.price_per_litre, 2)
+    # The bill uses the station's published price, locked onto the session
+    # when it started — never the price the phone sent.
+    fuel_type = session.get("fuel_type") or payload.fuel_type
+    price_per_litre = session.get("price_per_litre") or pricing_service.resolve_price(
+        db, session.get("station_id"), fuel_type,
+    )
+    if not price_per_litre:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"No {fuel_type} price is configured for this station",
+        )
+    client_price_mismatch = abs(float(payload.price_per_litre) - float(price_per_litre)) > 0.01
+    total_amount = round(payload.litres_dispensed * price_per_litre, 2)
     if total_amount <= 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -107,9 +123,11 @@ async def create_transaction(
         "nozzle_id": payload.nozzle_id,
         "user_id": payload.user_id,
         "vehicle_id": payload.vehicle_id,
-        "fuel_type": payload.fuel_type,
+        "fuel_type": fuel_type,
         "litres_dispensed": payload.litres_dispensed,
-        "price_per_litre": payload.price_per_litre,
+        "price_per_litre": price_per_litre,
+        "client_price_per_litre": payload.price_per_litre,
+        "client_price_mismatch": client_price_mismatch,
         "total_amount": total_amount,
         "payment_method": payload.payment_method.value,
         "status": "completed",
@@ -223,7 +241,10 @@ async def update_prices(payload: PriceUpdateRequest, _: dict = Depends(require_a
         "price_per_litre": payload.price_per_litre,
         "station_id": payload.station_id,
         "effective_from": now,
+        "created_at": now,
+        "is_sample": False,
     })
+    invalidate(TAG_STATIONS)
     return {"message": "Price updated"}
 
 

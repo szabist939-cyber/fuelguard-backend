@@ -4,7 +4,7 @@ import hashlib
 import logging
 import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
 
@@ -26,6 +26,8 @@ from models.iot import (
 )
 
 logger = logging.getLogger(__name__)
+
+from services import maintenance_service  # noqa: E402
 
 router = APIRouter()
 
@@ -72,7 +74,14 @@ def verify_device(device_id: str, x_device_key: str) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid device credentials",
         )
-    return {"id": doc.id, **data}
+    # Any authenticated contact (command poll, ack or ping) proves the device
+    # is alive, so the admin panel's online status follows real traffic.
+    now = datetime.now(timezone.utc)
+    try:
+        doc.reference.update({"status": "online", "last_ping": now})
+    except Exception:
+        logger.exception("Could not record heartbeat for device %s", device_id)
+    return {"id": doc.id, **data, "status": "online", "last_ping": now}
 
 
 @router.post("/devices/register", status_code=status.HTTP_201_CREATED)
@@ -460,6 +469,11 @@ async def ack_command(
     db     = get_db()
     device = verify_device(device_id, x_device_key)
 
+    # The firmware sends its heartbeat as an ack for the pseudo-command
+    # "ping". verify_device has already stamped last_ping, so just accept it.
+    if command_id == "ping":
+        return {"message": "Heartbeat recorded", "device_id": device_id}
+
     ref = db.collection(Collections.DEVICE_COMMANDS).document(command_id)
     doc = ref.get()
     if not doc.exists:
@@ -575,21 +589,7 @@ async def list_firmware(_: dict = Depends(require_admin)):
 
 
 @router.post("/telemetry/cleanup", status_code=status.HTTP_200_OK)
-async def cleanup_telemetry():
-    """
-    Cron-style retention job (no auth, mirrors the evidence auto-delete
-    pattern). Deletes telemetry older than TELEMETRY_RETENTION_DAYS.
-    """
-    db = get_db()
-    cutoff = datetime.now(timezone.utc) - timedelta(days=settings.TELEMETRY_RETENTION_DAYS)
-    docs = (
-        db.collection(Collections.TELEMETRY_LOGS)
-        .where("received_at", "<=", cutoff)
-        .limit(500)
-        .get()
-    )
-    deleted = 0
-    for d in docs:
-        d.reference.delete()
-        deleted += 1
-    return {"deleted_count": deleted, "cutoff": cutoff}
+async def cleanup_telemetry(_: dict = Depends(require_admin)):
+    """Manual trigger for telemetry retention (the scheduler runs it automatically)."""
+    return maintenance_service.cleanup_telemetry(get_db())
+

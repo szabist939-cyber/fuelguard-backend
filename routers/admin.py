@@ -225,6 +225,21 @@ async def update_complaint_status(
         update["outcome"] = outcome
     ref.update(update)
 
+    complaint = doc.to_dict()
+    if complaint.get("user_id"):
+        labels = {"open": "reopened", "in_progress": "being investigated",
+                  "resolved": "resolved", "closed": "closed"}
+        body = f"Your complaint \u201c{complaint.get('subject', 'complaint')}\u201d is now {labels.get(complaint_status, complaint_status)}."
+        if resolution_note:
+            body += f" Note: {resolution_note}"
+        note_id = f"complaint_{complaint_id}_{complaint_status}"
+        db.collection(Collections.NOTIFICATIONS).document(note_id).set({
+            "id": note_id, "type": "complaint", "audience": "user",
+            "user_id": complaint["user_id"], "title": "Complaint update", "body": body,
+            "complaint_id": complaint_id, "transaction_id": complaint.get("transaction_id"),
+            "is_read": False, "created_at": datetime.now(timezone.utc),
+        })
+
     # Repeatedly disputing valid fueling is itself a fraud signal. Resolving a
     # complaint as invalid feeds the customer side of the escalation ladder.
     flagging_result = None

@@ -134,3 +134,4 @@ class Collections:
     DEVICE_COMMANDS = "device_commands"
     TELEMETRY_LOGS  = "telemetry_logs"
     PRICE_HISTORY   = "price_history"
+    STATION_RATINGS = "station_ratings"

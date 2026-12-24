@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -14,8 +15,11 @@ from core.config import settings
 from core.dependencies import get_current_user, require_admin
 from core.firebase import Collections, get_db
 from models.evidence import EvidenceResponse
+from services.evidence_image import MAX_UPLOAD_BYTES, InvalidEvidenceImage, process_evidence_image
 
 logger = logging.getLogger(__name__)
+
+from services import maintenance_service  # noqa: E402
 
 router = APIRouter()
 PKT = ZoneInfo("Asia/Karachi")
@@ -77,9 +81,22 @@ async def upload_evidence(
         )
 
     captured_at = datetime.now(timezone.utc)
-    contents = await file.read()
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
+    watermark_txt = (
+        f"TXN:{transaction_id} | "
+        f"{captured_at.astimezone(PKT).strftime('%Y-%m-%d %H:%M:%S')} PKT"
+    )
+    # ── Validate, compress and burn the watermark into the pixels ────────────
+    try:
+        contents, image_stats = await asyncio.to_thread(
+            process_evidence_image, raw,
+            [f"TXN {transaction_id}",
+             f"{captured_at.astimezone(PKT).strftime('%Y-%m-%d %H:%M:%S')} PKT  |  Nozzle {nozzle_id}"],
+        )
+    except InvalidEvidenceImage as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    # ── Upload original to Cloudinary ─────────────────────────────────────────
+    # ── Upload processed image to Cloudinary ──────────────────────────────────
     public_id = f"fuelguard/evidence/{transaction_id}/{evidence_id}"
     upload_result = cloudinary.uploader.upload(
         BytesIO(contents),
@@ -101,10 +118,6 @@ async def upload_evidence(
 
     # ── Save metadata to Firestore ─────────────────────────────────────────────
     delete_at = datetime.now(timezone.utc) + timedelta(days=settings.EVIDENCE_RETENTION_DAYS)
-    watermark_txt = (
-        f"TXN:{transaction_id} | "
-        f"{captured_at.astimezone(PKT).strftime('%Y-%m-%d %H:%M:%S')} PKT"
-    )
 
     doc_data = {
         "id":               evidence_id,
@@ -120,6 +133,8 @@ async def upload_evidence(
             "uploaded_by":       current_user["uid"],
             "original_filename": file.filename,
             "capture_time_pkt":  captured_at.astimezone(PKT).isoformat(),
+            "watermarked":       True,
+            **image_stats,
         },
         "watermark_text": watermark_txt,
         "delete_at":      delete_at,
@@ -177,27 +192,9 @@ async def delete_evidence(evidence_id: str, _: dict = Depends(require_admin)):
 
 
 @router.post("/auto-delete", status_code=status.HTTP_200_OK)
-async def auto_delete_expired_evidence():
-    """Background job — enforces the evidence retention policy."""
-    db = get_db()
-    now = datetime.now(timezone.utc)
-    docs = db.collection(Collections.EVIDENCE).where("delete_at", "<=", now).get()
-
-    cloudinary_ready = _init_cloudinary()
-    deleted = 0
-    for doc in docs:
-        data = doc.to_dict()
-        public_id = data.get("cloudinary_public_id")
-        if public_id and cloudinary_ready:
-            try:
-                cloudinary.uploader.destroy(public_id, resource_type="image")
-            except Exception:
-                logger.exception("Cloudinary delete failed for %s", public_id)
-        db.collection(Collections.EVIDENCE).document(doc.id).delete()
-        deleted += 1
-
-    return {"deleted_count": deleted}
-
+async def auto_delete_expired_evidence(_: dict = Depends(require_admin)):
+    """Manual trigger for the evidence retention job (the scheduler runs it automatically)."""
+    return maintenance_service.purge_expired_evidence(get_db())
 
 @router.get("")
 async def list_all_evidence(

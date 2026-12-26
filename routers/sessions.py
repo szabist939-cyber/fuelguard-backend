@@ -138,54 +138,140 @@ async def scan_qr(payload: QRScanRequest, current_user: dict = Depends(get_curre
     return {"session_id": session_id, "status": "active", "nozzle_id": session["nozzle_id"]}
 
 
+# ── Nozzle queue ─────────────────────────────────────────────────────────────
+# One customer holds a nozzle at a time. Anyone else who scans it joins a
+# first-come queue and the app checks in every few seconds; the first customer
+# in line is promoted as soon as the nozzle is free. Holding the nozzle is
+# claimed in a Firestore transaction on the nozzle document, so two phones can
+# never both win it.
+
+QUEUED = "queued"
+
+
+def _session_is_live(s: dict, now: datetime) -> bool:
+    """True while an active session still holds its nozzle."""
+    if s.get("status") != "active" or s.get("transaction_id"):
+        return False
+    started = ensure_utc(s.get("started_at")) or ensure_utc(s.get("created_at"))
+    return bool(started) and started > now - timedelta(minutes=settings.SESSION_ACTIVE_TIMEOUT_MINUTES)
+
+
+def _current_holder(db, nozzle_id: str, now: datetime) -> dict | None:
+    """The live session on this nozzle, timing out abandoned ones on the way."""
+    holder = None
+    for d in (db.collection(Collections.SESSIONS)
+              .where("nozzle_id", "==", nozzle_id).where("status", "==", "active").get()):
+        sd = d.to_dict()
+        if _session_is_live(sd, now):
+            holder = holder or sd
+        elif not sd.get("transaction_id"):
+            d.reference.update({"status": "timed_out", "ended_at": now, "close_reason": "inactive_timeout"})
+    return holder
+
+
+def _waiting_line(db, nozzle_id: str, now: datetime) -> list[dict]:
+    """Queued sessions in arrival order; customers who stopped checking in are dropped."""
+    stale_before = now - timedelta(seconds=settings.QUEUE_STALE_SECONDS)
+    line = []
+    for d in (db.collection(Collections.SESSIONS)
+              .where("nozzle_id", "==", nozzle_id).where("status", "==", QUEUED).get()):
+        sd = d.to_dict()
+        seen = ensure_utc(sd.get("last_seen_at")) or ensure_utc(sd.get("queued_at"))
+        if not seen or seen < stale_before:
+            d.reference.update({"status": "left_queue", "ended_at": now, "close_reason": "stopped_waiting"})
+            continue
+        line.append(sd)
+    line.sort(key=lambda x: ensure_utc(x.get("queued_at")) or now)
+    return line
+
+
+def _claim_nozzle(db, nozzle_id: str, session_id: str, now: datetime, write) -> bool:
+    """Atomically make `session_id` the nozzle's holder; `write(tx)` runs only on success."""
+    nozzle_ref = db.collection(Collections.NOZZLES).document(nozzle_id)
+
+    @transactional
+    def run(tx) -> bool:
+        snap = nozzle_ref.get(transaction=tx)
+        holder_id = (snap.to_dict() or {}).get("current_session_id")
+        if holder_id and holder_id != session_id:
+            holder = db.collection(Collections.SESSIONS).document(holder_id).get(transaction=tx)
+            if holder.exists and _session_is_live(holder.to_dict(), now):
+                return False
+        write(tx)
+        tx.update(nozzle_ref, {"current_session_id": session_id})
+        return True
+
+    return run(db.transaction())
+
+
+def _queue_status(session: dict, line: list[dict]) -> dict:
+    ids = [q["id"] for q in line]
+    position = ids.index(session["id"]) + 1 if session["id"] in ids else len(ids) + 1
+    return {
+        "session_id": session["id"],
+        "nozzle_id": session["nozzle_id"],
+        "status": QUEUED,
+        "position": position,
+        "ahead": position - 1,
+        "message": (
+            "This pump is being used by another customer. "
+            + ("You are next in line." if position == 1 else f"You are number {position} in line.")
+        ),
+    }
+
+
+def _advance(db, session: dict, now: datetime) -> dict:
+    """Check a queued session in; promote it when it reaches the front and the pump is free."""
+    ref = db.collection(Collections.SESSIONS).document(session["id"])
+    ref.update({"last_seen_at": now})
+    holder = _current_holder(db, session["nozzle_id"], now)
+    line = _waiting_line(db, session["nozzle_id"], now)
+    if holder is None and line and line[0]["id"] == session["id"]:
+        promoted = _claim_nozzle(
+            db, session["nozzle_id"], session["id"], now,
+            lambda tx: tx.update(ref, {"status": "active", "started_at": now, "promoted_at": now}),
+        )
+        if promoted:
+            return {"session_id": session["id"], "nozzle_id": session["nozzle_id"], "status": "active", "position": 0}
+    return _queue_status(session, line)
+
+
 @router.post("/start", status_code=status.HTTP_200_OK)
 async def start_device_session(
     payload: DeviceSessionRequest,
     current_user: dict = Depends(get_current_user),
 ):
     """
-    Device-initiated session — used when the app connects to the ESP32 via
-    WiFi QR and queries /info for the nozzle_id instead of scanning a
-    backend-generated QR code.
+    Device-initiated session, used when the app scans a nozzle QR. If the pump
+    is free the customer gets it straight away (status "active"); otherwise
+    they join the queue (status "queued") and poll GET /sessions/{id}/queue.
     """
-    db = get_db()
+    db  = get_db()
+    now = datetime.now(timezone.utc)
+    uid = current_user["uid"]
 
     nozzle_doc = db.collection(Collections.NOZZLES).document(payload.nozzle_id).get()
     if not nozzle_doc.exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Nozzle not found")
-    _check_attendant(db, nozzle_doc.to_dict().get("assigned_employee_id"))
+    nozzle = nozzle_doc.to_dict()
+    _check_attendant(db, nozzle.get("assigned_employee_id"))
 
-    # If an active session already exists for this nozzle, reuse it.
-    existing = (
-        db.collection(Collections.SESSIONS)
-        .where("nozzle_id", "==", payload.nozzle_id)
-        .where("status", "==", "active")
-        .limit(1)
-        .get()
-    )
-    if existing:
-        s = existing[0].to_dict()
-        if s.get("user_id") == current_user["uid"]:
-            return {"session_id": s["id"], "nozzle_id": payload.nozzle_id, "status": "active"}
-        started = ensure_utc(s.get("started_at")) or ensure_utc(s.get("created_at"))
-        cutoff  = datetime.now(timezone.utc) - timedelta(minutes=settings.SESSION_ACTIVE_TIMEOUT_MINUTES)
-        if s.get("transaction_id") or not started or started > cutoff:
-            raise HTTPException(status_code=409, detail="Nozzle is in use by another customer")
-        # Someone else abandoned the nozzle long ago — free it for this customer.
-        existing[0].reference.update({
-            "status": "timed_out",
-            "ended_at": datetime.now(timezone.utc),
-            "close_reason": "inactive_timeout",
-        })
+    # Re-scanning returns the customer's existing place instead of a new one.
+    for d in (db.collection(Collections.SESSIONS)
+              .where("nozzle_id", "==", payload.nozzle_id).where("user_id", "==", uid).get()):
+        sd = d.to_dict()
+        if _session_is_live(sd, now):
+            return {"session_id": sd["id"], "nozzle_id": payload.nozzle_id, "status": "active", "position": 0}
+        if sd.get("status") == QUEUED:
+            return _advance(db, sd, now)
 
     session_id = str(uuid.uuid4())
-    now        = datetime.now(timezone.utc)
     session_doc = {
         "id":             session_id,
         "nozzle_id":      payload.nozzle_id,
-        "station_id":     nozzle_doc.to_dict().get("station_id"),
-        "employee_id":    nozzle_doc.to_dict().get("assigned_employee_id"),
-        "user_id":        current_user["uid"],
+        "station_id":     nozzle.get("station_id"),
+        "employee_id":    nozzle.get("assigned_employee_id"),
+        "user_id":        uid,
         "status":         "active",
         "qr_data":        None,
         "started_at":     now,
@@ -196,8 +282,39 @@ async def start_device_session(
         "transaction_id": None,
         "created_at":     now,
     }
-    db.collection(Collections.SESSIONS).document(session_id).set(session_doc)
-    return {"session_id": session_id, "nozzle_id": payload.nozzle_id, "status": "active"}
+    ref = db.collection(Collections.SESSIONS).document(session_id)
+
+    holder = _current_holder(db, payload.nozzle_id, now)
+    line = _waiting_line(db, payload.nozzle_id, now)
+    if holder is None and not line and _claim_nozzle(
+        db, payload.nozzle_id, session_id, now, lambda tx: tx.set(ref, session_doc)
+    ):
+        return {"session_id": session_id, "nozzle_id": payload.nozzle_id, "status": "active", "position": 0}
+
+    queued_doc = {**session_doc, "status": QUEUED, "started_at": None, "queued_at": now, "last_seen_at": now}
+    ref.set(queued_doc)
+    return _queue_status(queued_doc, line + [queued_doc])
+
+
+@router.get("/{session_id}/queue")
+async def get_queue_status(session_id: str, current_user: dict = Depends(get_current_user)):
+    """Queued customers poll this; it promotes them when it is their turn."""
+    db  = get_db()
+    doc = db.collection(Collections.SESSIONS).document(session_id).get()
+    if not doc.exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    session = doc.to_dict()
+    if session.get("user_id") != current_user["uid"]:
+        raise HTTPException(status_code=403, detail="Not your session")
+    now = datetime.now(timezone.utc)
+    if session.get("status") == QUEUED:
+        return _advance(db, session, now)
+    if _session_is_live(session, now):
+        return {"session_id": session_id, "nozzle_id": session["nozzle_id"], "status": "active", "position": 0}
+    return {
+        "session_id": session_id, "nozzle_id": session["nozzle_id"], "status": session.get("status"),
+        "message": "Your place in the queue expired. Scan the pump again to rejoin.",
+    }
 
 
 @router.get("/active")
@@ -250,12 +367,15 @@ async def get_session_pricing(session_id: str, current_user: dict = Depends(get_
     session = doc.to_dict()
     if session.get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
         raise HTTPException(status_code=403, detail="Not your session")
+    if session.get("status") == QUEUED:
+        raise HTTPException(status_code=409, detail="You are still in the queue for this pump. Please wait for your turn.")
 
+    nozzle_doc = db.collection(Collections.NOZZLES).document(session["nozzle_id"]).get()
+    nozzle     = (nozzle_doc.to_dict() or {}) if nozzle_doc.exists else {}
     fuel_type = session.get("fuel_type")
     price     = session.get("price_per_litre")
     if not fuel_type or not price:
-        nozzle_doc = db.collection(Collections.NOZZLES).document(session["nozzle_id"]).get()
-        fuel_type  = (nozzle_doc.to_dict() or {}).get("fuel_type", "petrol") if nozzle_doc.exists else "petrol"
+        fuel_type  = nozzle.get("fuel_type", "petrol")
         price      = pricing_service.resolve_price(db, session.get("station_id"), fuel_type)
         if not price:
             raise HTTPException(
@@ -271,6 +391,13 @@ async def get_session_pricing(session_id: str, current_user: dict = Depends(get_
         "fuel_type": fuel_type,
         "price_per_litre": price,
         "discrepancy_threshold_percent": rules.discrepancy_threshold_percent,
+        # The app scales raw ESP32 readings and rejects impossible ones.
+        "meter": {
+            "flow_scale": float(nozzle.get("flow_meter_scale") or 1.0),
+            "dispenser_scale": float(nozzle.get("dispenser_scale") or 1.0),
+            "max_flow_lpm": float(nozzle.get("max_flow_rate") or 60.0),
+            "max_litres": settings.MAX_LITRES_PER_FILL,
+        },
     }
 
 
@@ -327,10 +454,11 @@ async def close_session(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
     if doc.to_dict().get("user_id") != current_user["uid"] and current_user.get("role") not in ("admin", "super_admin"):
         raise HTTPException(status_code=403, detail="Not your session")
-    if doc.to_dict()["status"] not in ("active", "pending"):
+    current = doc.to_dict()["status"]
+    if current not in ("active", "pending", QUEUED):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Session is already closed")
     ref.update({
-        "status": "completed",
+        "status": "left_queue" if current == QUEUED else "completed",
         "ended_at": datetime.now(timezone.utc),
         "close_reason": payload.reason,
     })

@@ -43,8 +43,19 @@ def timeout_sessions(db) -> dict:
         doc.reference.update({"status": "timed_out", "ended_at": now, "close_reason": "inactive_timeout"})
         active_closed += 1
 
+    # Customers waiting in a nozzle queue whose app stopped checking in.
+    queue_cutoff = now - timedelta(seconds=settings.QUEUE_STALE_SECONDS)
+    queue_dropped = 0
+    for doc in sessions.where("status", "==", "queued").get():
+        data = doc.to_dict()
+        seen = ensure_utc(data.get("last_seen_at")) or ensure_utc(data.get("queued_at"))
+        if not seen or seen < queue_cutoff:
+            doc.reference.update({"status": "left_queue", "ended_at": now, "close_reason": "stopped_waiting"})
+            queue_dropped += 1
+
     return {"timed_out_sessions_closed": pending_closed + active_closed,
-            "pending_expired": pending_closed, "active_abandoned": active_closed}
+            "pending_expired": pending_closed, "active_abandoned": active_closed,
+            "queue_dropped": queue_dropped}
 
 
 def purge_expired_evidence(db) -> dict:

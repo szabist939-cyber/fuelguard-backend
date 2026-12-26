@@ -76,7 +76,12 @@ class Settings(BaseSettings):
     SCHEDULER_ENABLED: bool = True
     SCHEDULER_INTERVAL_SECONDS: int = 300
     # An active session nobody finished frees its nozzle after this long.
-    SESSION_ACTIVE_TIMEOUT_MINUTES: int = 45
+    SESSION_ACTIVE_TIMEOUT_MINUTES: int = 15
+    # Nozzle queue: a waiting customer whose app stops checking in for this
+    # long is dropped from the line.
+    QUEUE_STALE_SECONDS: int = 90
+    # No single fill-up can exceed this, whatever the meters report.
+    MAX_LITRES_PER_FILL: float = 300.0
 
     @field_validator("JWT_SECRET_KEY")
     @classmethod

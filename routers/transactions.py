@@ -10,7 +10,8 @@ from google.api_core.exceptions import Aborted, AlreadyExists, DeadlineExceeded,
 
 from core.cache import TAG_DASHBOARD, TAG_NOZZLES, TAG_STATIONS, TAG_TRANSACTIONS, invalidate
 from core.dependencies import get_current_user, require_admin
-from core.firebase import Collections, get_db
+from core.config import settings
+from core.firebase import Collections, ensure_utc, get_db
 from models.transaction import (
     PriceUpdateRequest,
     TransactionCreate,
@@ -80,6 +81,11 @@ async def create_transaction(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Session is not active",
         )
+
+    # Physical plausibility: a mis-calibrated or noisy meter must never turn
+    # into a bill. The ceiling is the nozzle's maximum flow rate over the time
+    # the session has been open (with headroom), capped per fill-up.
+    _reject_impossible_reading(db, session, payload, session_doc.reference)
 
     # Blacklist enforcement runs before anything is written. A level 3
     # attendant is suspended and cannot dispense; lower levels travel as
@@ -352,3 +358,33 @@ async def apply_price_update(
     })
     invalidate(TAG_TRANSACTIONS, TAG_DASHBOARD)
     return {"message": "Price updated", "new_total_amount": new_total}
+
+
+def _reject_impossible_reading(db, session: dict, payload, session_ref) -> None:
+    nozzle_doc = db.collection(Collections.NOZZLES).document(payload.nozzle_id).get()
+    max_lpm = float(((nozzle_doc.to_dict() or {}).get("max_flow_rate") if nozzle_doc.exists else None) or 60.0)
+    started = ensure_utc(session.get("started_at")) or ensure_utc(session.get("created_at"))
+    minutes_open = ((datetime.now(timezone.utc) - started).total_seconds() / 60.0) if started else 60.0
+    ceiling = min(settings.MAX_LITRES_PER_FILL, max_lpm * max(minutes_open, 1.0) * 1.5 + 2.0)
+    readings = {
+        "dispensed": payload.litres_dispensed,
+        "flow meter": payload.flowmeter_litres,
+        "dispenser": payload.dispenser_litres,
+    }
+    worst = max((v for v in readings.values() if v is not None), default=0.0)
+    if worst <= ceiling:
+        return
+    # Free the nozzle for the next customer in the queue.
+    session_ref.update({
+        "status": "completed",
+        "ended_at": datetime.now(timezone.utc),
+        "close_reason": "implausible_reading",
+        "rejected_reading_litres": worst,
+    })
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=(
+            f"The meter reported {worst:,.1f} L, which this nozzle cannot physically dispense "
+            f"(limit {ceiling:,.0f} L). The nozzle needs calibration. No charge was made."
+        ),
+    )

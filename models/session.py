@@ -10,6 +10,8 @@ class SessionStatus(str, Enum):
     COMPLETED = "completed"
     TIMED_OUT = "timed_out"
     CANCELLED = "cancelled"
+    QUEUED    = "queued"       # waiting for the nozzle to become free
+    LEFT_QUEUE = "left_queue"  # left the line, or stopped checking in
 
 
 class QRGenerateRequest(BaseModel):

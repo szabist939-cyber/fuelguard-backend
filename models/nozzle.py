@@ -34,6 +34,10 @@ class NozzleCreate(BaseModel):
     flow_meter_model: Optional[str] = None
     max_flow_rate: float = Field(default=60.0, description="Max flow rate in litres/min")
     assigned_employee_id: Optional[str] = None
+    # Multiplies the ESP32's raw readings: set from a test pour of a known
+    # volume (actual litres / litres the device reported).
+    flow_meter_scale: float = Field(default=1.0, gt=0, le=1000)
+    dispenser_scale: float = Field(default=1.0, gt=0, le=1000)
 
 
 class NozzleUpdate(BaseModel):
@@ -41,9 +45,11 @@ class NozzleUpdate(BaseModel):
     fuel_type: Optional[FuelType] = None
     ble_device_name: Optional[str] = None
     flow_meter_model: Optional[str] = None
-    max_flow_rate: Optional[float] = None
+    max_flow_rate: Optional[float] = Field(default=None, gt=0, le=500)
     status: Optional[NozzleStatus] = None
     assigned_employee_id: Optional[str] = None
+    flow_meter_scale: Optional[float] = Field(default=None, gt=0, le=1000)
+    dispenser_scale: Optional[float] = Field(default=None, gt=0, le=1000)
 
 
 class NozzleResponse(BaseModel):
@@ -56,6 +62,8 @@ class NozzleResponse(BaseModel):
     hardware_serial: Optional[str] = None
     flow_meter_model: Optional[str] = None
     max_flow_rate: float
+    flow_meter_scale: float = 1.0
+    dispenser_scale: float = 1.0
     status: NozzleStatus
     is_active: bool
     tamper_detected: bool

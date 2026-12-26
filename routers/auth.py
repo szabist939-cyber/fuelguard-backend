@@ -30,6 +30,7 @@ from models.user import (
     UserCreateWithFirebase,
     UserLogin,
     UserLoginWithFirebase,
+    UserRole,
 )
 from services.auth_service import (
     create_firebase_auth_user,
@@ -65,6 +66,23 @@ async def _verify_via_firebase(email: str, password: str) -> bool:
         return False
 
 
+def _profile_from_token(decoded: dict) -> dict:
+    """A customer profile for a Firebase user who has none yet."""
+    email = decoded.get("email", "") or ""
+    name = (decoded.get("name") or "").strip() or email.split("@")[0] or "FuelGuard user"
+    return {
+        "uid":            decoded["uid"],
+        "email":          email,
+        "full_name":      name,
+        "phone":          decoded.get("phone_number"),
+        "role":           "customer",
+        "avatar_url":     decoded.get("picture"),
+        "is_active":      True,
+        "email_verified": decoded.get("email_verified", False),
+        "created_at":     datetime.now(timezone.utc),
+    }
+
+
 @router.post("/signup", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 async def signup(payload: UserCreateWithFirebase):
     """
@@ -80,6 +98,12 @@ async def signup(payload: UserCreateWithFirebase):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or expired Firebase token. Please try again.",
+        )
+
+    if payload.role not in (UserRole.CUSTOMER, UserRole.DRIVER):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Staff accounts are created by an administrator.",
         )
 
     uid   = decoded["uid"]
@@ -142,12 +166,16 @@ async def login(payload: UserLoginWithFirebase):
     db  = get_db()
     doc = db.collection(Collections.USERS).document(uid).get()
     if not doc.exists:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Account not found. Please sign up first.",
-        )
-
-    user = doc.to_dict()
+        # The Firebase account exists (the token is valid) but the profile was
+        # never written — signup created the Firebase user and then the
+        # /auth/signup call failed. Finish the signup here as a customer instead
+        # of locking the person out forever ("email already in use" on signup,
+        # "account not found" on login).
+        user = _profile_from_token(decoded)
+        db.collection(Collections.USERS).document(uid).set(user)
+        logger.info("Login: created missing profile for %s", uid)
+    else:
+        user = doc.to_dict()
     if not user.get("is_active", True):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

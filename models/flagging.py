@@ -48,6 +48,10 @@ class BlacklistStatus(str, Enum):
 
 class FlaggingRules(BaseModel):
     discrepancy_threshold_percent: float = Field(default=5.0, gt=0, le=100)
+    # Two meters on the same pipe never agree to the last drop: fill-up lag
+    # between them and one-pulse resolution leave a few tens of millilitres.
+    # A difference must exceed this AND the percentage to count as fraud.
+    discrepancy_tolerance_litres: float  = Field(default=0.05, ge=0, le=5)
     flag_window_days: int                = Field(default=30, ge=1, le=365)
     employee_flags_to_blacklist: int     = Field(default=3, ge=1)
     station_flags_to_blacklist: int      = Field(default=4, ge=1)
@@ -63,6 +67,7 @@ class FlaggingRules(BaseModel):
 
 class FlaggingRulesUpdate(BaseModel):
     discrepancy_threshold_percent: Optional[float] = Field(default=None, gt=0, le=100)
+    discrepancy_tolerance_litres: Optional[float]  = Field(default=None, ge=0, le=5)
     flag_window_days: Optional[int]                = Field(default=None, ge=1, le=365)
     employee_flags_to_blacklist: Optional[int]     = Field(default=None, ge=1)
     station_flags_to_blacklist: Optional[int]      = Field(default=None, ge=1)

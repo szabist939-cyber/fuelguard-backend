@@ -333,7 +333,18 @@ async def flag_transaction(
 
     flagging_result = None
     rules = flagging_service.get_rules(db)
-    if discrepancy_percent is not None and discrepancy_percent >= rules.discrepancy_threshold_percent:
+    within_meter_tolerance = (
+        payload.flowmeter_litres is not None
+        and payload.dispenser_litres is not None
+        and not flagging_service.exceeds_discrepancy(
+            payload.flowmeter_litres, payload.dispenser_litres, rules
+        )
+    )
+    if (
+        discrepancy_percent is not None
+        and discrepancy_percent >= rules.discrepancy_threshold_percent
+        and not within_meter_tolerance
+    ):
         res = flagging_service.flag_transaction_entities(
             db, tx,
             trigger_type="flow_discrepancy",

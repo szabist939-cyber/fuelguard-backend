@@ -391,6 +391,7 @@ async def get_session_pricing(session_id: str, current_user: dict = Depends(get_
         "fuel_type": fuel_type,
         "price_per_litre": price,
         "discrepancy_threshold_percent": rules.discrepancy_threshold_percent,
+        "discrepancy_tolerance_litres": rules.discrepancy_tolerance_litres,
         # The app scales raw ESP32 readings and rejects impossible ones.
         "meter": {
             "flow_scale": float(nozzle.get("flow_meter_scale") or 1.0),

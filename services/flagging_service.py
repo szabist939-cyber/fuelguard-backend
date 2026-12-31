@@ -46,6 +46,20 @@ def get_rules(db=None) -> FlaggingRules:
     return _DEFAULT_RULES
 
 
+def exceeds_discrepancy(flow: float, dispenser: float, rules: FlaggingRules) -> bool:
+    """
+    Whether the dispenser's figure is too far from the flow meter's to be
+    measuring error. Both the percentage threshold and the absolute meter
+    tolerance must be exceeded; a dispenser figure with no measured flow
+    counts once it is above the tolerance.
+    """
+    if abs(dispenser - flow) <= rules.discrepancy_tolerance_litres:
+        return False
+    if flow <= 0:
+        return dispenser > 0
+    return abs(dispenser - flow) / flow * 100 >= rules.discrepancy_threshold_percent
+
+
 def save_rules(db, update: dict, updated_by: str) -> FlaggingRules:
     current = get_rules(db).model_dump(exclude_none=True)
     current.update({k: v for k, v in update.items() if v is not None})

@@ -168,15 +168,11 @@ def analyze_transaction_for_fraud(db, transaction: dict) -> list[dict[str, Any]]
     flow = transaction.get("flowmeter_litres")
     dispenser = transaction.get("dispenser_litres")
     discrepancy_percent = None
-    exceeds_threshold = False
     if flow is not None and dispenser is not None:
         if flow > 0:
             raw_percent = (Decimal(str(dispenser)) - Decimal(str(flow))) / Decimal(str(flow)) * 100
             discrepancy_percent = round(float(raw_percent), 2)
-            exceeds_threshold = abs(raw_percent) >= Decimal(str(rules.discrepancy_threshold_percent))
-        if (flow == 0 and dispenser > 0) or (
-            exceeds_threshold
-        ):
+        if flagging_service.exceeds_discrepancy(float(flow), float(dispenser), rules):
             _create_alert("flow_discrepancy", (
                 f"Flow meter recorded {flow:.3f} L; dispenser recorded {dispenser:.3f} L. "
                 + (f"Difference: {discrepancy_percent:+.2f}%." if discrepancy_percent is not None
